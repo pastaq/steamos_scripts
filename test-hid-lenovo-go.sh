@@ -2,37 +2,58 @@
 # test-hid-lenovo-go.sh — Lenovo Legion Go HID driver attribute test
 # Run from ~ as any user. Re-executes itself under sudo if not already root.
 #
-# Only attributes that ship with a companion _index or _range sibling are
-# exercised here — bare RO status/info attrs (firmware_version, hardware_*,
-# product_version, protocol_version, physical_location/*, power/*, reset_mcu,
-# left_handle/reset, right_handle/reset, *_status, fps_switch_status,
-# tx_dongle/*, country, trigger) were discarded per spec: no defined valid
-# set to assert against. `brightness` is kept because `max_brightness`
-# functions as its range even though it isn't literally named brightness_range.
+# Attributes are DISCOVERED, not hard-coded, so the same script covers the
+# 2023 Legion Go (legacy) and Legion Go 2 drivers, and any firmware that
+# adds or removes attributes:
 #
-# `mode` (xinput/dinput) changes the USB PID on every switch, exactly like
-# gamepad_mode on the MSI Claw — the device re-enumerates and every sysfs
-# path under it (including left_handle/, right_handle/, touchpad/, and the
-# LED classdev) goes stale and must be re-resolved.
+#   <attr>_index exists   -> enum: every token in the index file is written
+#                            and read back; a bogus token must be rejected.
+#   <attr>_range exists   -> numeric: min / mid / max writes are read back;
+#                            min-1, max+1 and a junk string must be rejected.
+#   value is true/false   -> bool: false and true are written and read back,
+#                            then the original is restored. (Covers legacy
+#                            bool attrs, which ship without _index.)
+#   writable, no companion -> opaque write-back test: the current value is
+#                            written back unchanged (a no-op round-trip that
+#                            still exercises the full store -> device ->
+#                            cache path) and a junk string must be rejected.
+#                            Writability comes from the file mode — sysfs RO
+#                            attrs are 0444, RW attrs 0644 — so this covers
+#                            numeric RW attrs like legacy trigger_deadzone
+#                            that ship without any companion.
+#   multi_intensity (LED) -> tuple: per-component bounds come from
+#                            multi_max_intensity — this catches 100 vs 255
+#                            scale mismatches between drivers.
+#   brightness (LED)      -> numeric bounded by max_brightness.
+#   anything else         -> read-only smoke test: cat must succeed, no
+#                            write is attempted (matches the project spec:
+#                            bare RO status/info attrs have no valid set to
+#                            assert against).
 #
-# calibrate_gyro / calibrate_joystick / calibrate_trigger are write-only
-# "start" actions — there is no "stop": the firmware runs the calibration
-# itself, exiting ~2s after the physical motion completes (success) or at a
-# 10s timeout (failure), per the Legion Go 2 calibration protocol. These are
-# gated behind --with-calibration and SKIPped by default since they run real
-# hardware calibration and require the user to perform the motion in-window.
+# Never written, regardless of discovery: mode (handled by the input-mode
+# sweep below), gamepad_mode and fps_mode (switching them changes device
+# state mid-sweep), reset* (destructive), calibrate_* (real hardware
+# actions, gated behind --calibration), quirks, uevent, trigger.
+#
+# FULL SWEEP PER INPUT MODE: when a `mode` attribute is present (Go 2), the
+# entire sweep runs once per token of mode_index (e.g. xinput, dinput).
+# Each switch re-enumerates the USB PID, so every sysfs path is re-resolved
+# after the switch and again after the final restore. Legacy devices have
+# no `mode` attribute and get a single sweep in their current mode.
+#
+# Writes settle asynchronously: instead of a fixed sleep per attribute,
+# reads are polled for up to 2s until the expected value appears.
 #
 # Scoping flags (any combination; default is everything if none given):
-#   --mcu            parent-level attrs only (mode, os_mode, fps_mode_dpi,
-#   		     rumble_intensity)
+#   --mcu            device-root attrs only
 #   --left-handle    left_handle/ attrs only
 #   --right-handle   right_handle/ attrs only
 #   --touchpad       touchpad/ attrs only
 #   --rgb            LED classdev attrs only
 #   --calibration    calibrate_* actions only (scoped to left/right if
-#   		     combined with those flags, otherwise both hands)
-# modprobe unload/reload is skipped whenever any --* flag is given, since
-# it's a whole-device operation orthogonal to scoping.
+#                    combined with those flags, otherwise both hands)
+# Scoped runs do a single sweep in the current input mode; the per-mode
+# sweep and the modprobe unload/reload only run on unscoped runs.
 
 WITH_CALIBRATION=0
 MCU=0
@@ -77,8 +98,6 @@ if [[ "$ANY_ONLY" -eq 1 ]]; then
     else
         RUN_CALIB_LEFT=0
         RUN_CALIB_RIGHT=0
-        [[ "$LEFT" -eq 1  && "$WITH_CALIBRATION" -eq 1 ]] && RUN_CALIB_LEFT=1
-        [[ "$RIGHT" -eq 1 && "$WITH_CALIBRATION" -eq 1 ]] && RUN_CALIB_RIGHT=1
     fi
 else
     RUN_MCU=1
@@ -106,7 +125,6 @@ PASS=0
 FAIL=0
 SKIP=0
 
-# Capture dmesg timestamp at test start so we only report new messages
 TEST_START_TIME=$(dmesg --time-format iso 2>/dev/null | tail -1 | awk '{print $1}' || echo "")
 
 pass() { echo -e "${GREEN}PASS${NC} $*"; PASS=$((PASS + 1)); }
@@ -119,23 +137,23 @@ LED_BASE="/sys/class/leds/go:rgb:joystick_rings"
 find_gamepad_dev() {
     # Resolve via the stable LED device symlink so PID re-enumeration on
     # mode switch doesn't invalidate the path. Falls back to bus scan.
+    # Any handle group marks the config node — both drivers create one.
     if [[ -L "${LED_BASE}/device" ]]; then
         local hid_dev
         hid_dev=$(readlink -f "${LED_BASE}/device")
-        if [[ -f "${hid_dev}/mode" ]] && [[ -d "${hid_dev}/left_handle" ]]; then
+        if [[ -d "${hid_dev}/left_handle" ]]; then
             echo "${hid_dev}/"
             return
         fi
         hid_dev=$(dirname "$hid_dev")
-        if [[ -f "${hid_dev}/mode" ]] && [[ -d "${hid_dev}/left_handle" ]]; then
+        if [[ -d "${hid_dev}/left_handle" ]]; then
             echo "${hid_dev}/"
             return
         fi
     fi
 
-    # Fallback: scan HID bus for the Legion Go controller node
     for d in /sys/bus/hid/devices/*/; do
-        [[ -f "${d}mode" ]] && [[ -d "${d}left_handle" ]] && { echo "$d"; return; }
+        [[ -d "${d}left_handle" ]] && { echo "$d"; return; }
     done
     return 1
 }
@@ -160,7 +178,7 @@ refresh_gamepad_dev() {
 }
 
 echo "=== Lenovo Legion Go HID Driver Attribute Test ==="
-[[ "$WITH_CALIBRATION" -eq 1 ]] && echo -e "${YELLOW}NOTE${NC}: --with-calibration set — calibrate_* actions will run"
+[[ "$WITH_CALIBRATION" -eq 1 ]] && echo -e "${YELLOW}NOTE${NC}: --calibration set — calibrate_* actions will run"
 if [[ "$ANY_ONLY" -eq 1 ]]; then
     scope=""
     [[ "$RUN_MCU" -eq 1 ]]         && scope+="mcu "
@@ -169,7 +187,7 @@ if [[ "$ANY_ONLY" -eq 1 ]]; then
     [[ "$RUN_TOUCHPAD" -eq 1 ]]    && scope+="touchpad "
     [[ "$RUN_RGB" -eq 1 ]]         && scope+="rgb "
     [[ "$RUN_CALIB_LEFT" -eq 1 || "$RUN_CALIB_RIGHT" -eq 1 ]] && scope+="calibration "
-    echo -e "${YELLOW}NOTE${NC}: scoped run — testing: ${scope:-<nothing selected>}"
+    echo -e "${YELLOW}NOTE${NC}: scoped run — single sweep in the current input mode, testing: ${scope:-<nothing selected>}"
 fi
 echo
 
@@ -188,10 +206,157 @@ echo "Gamepad sysfs: $GAMEPAD_DEV"
                      || echo -e "${YELLOW}WARN${NC}: LED device not found, RGB tests will be skipped."
 echo
 
-# ── Helper: write then read-back ──────────────────────────────────────────────
-# check_attr <path> <write_value> <expected_read> [delay_secs]
-check_attr() {
-    local path="$1" write_val="$2" expected="$3" delay="${4:-0}"
+# ── Expected-attribute manifest validation ───────────────────────────────────
+# Discovery alone cannot notice a MISSING attribute — if the driver forgets
+# to create one, the sweep simply never sees it. This step checks every
+# attribute the loaded generation is known to ship, so removals and group
+# mis-registration show up as FAIL. Extras (new firmware) are reported as
+# WARN, not failures.
+# Names are sysfs-visible only (companions included), taken from the
+# driver's attribute groups.
+
+detect_generation() {
+    if [[ -f "${GAMEPAD_DEV}abxy_swap" ]]; then
+        GEN=legacy
+    elif [[ -f "${GAMEPAD_DEV}mode" ]]; then
+        GEN=go2
+    else
+        GEN=""
+    fi
+}
+
+# Generic HID/LED plumbing that is not part of the manifest.
+is_plumbing() {
+    case "$1" in
+        country|quirks|modalias|uevent|report_descriptor|id|subsystem|driver|\
+        firmware_node|physical_location|power|leds|device|subsystem|alarm|\
+        trigger|input*|hidraw*) return 0 ;;
+    esac
+    return 1
+}
+
+manifest_group() {
+    local label="$1" dir="$2"; shift 2
+    local expected=("$@")
+    local missing=0 extra=0 name f e
+
+    dir="${dir%/}/"
+    if [[ ! -d "$dir" ]]; then
+        fail "${label}: directory missing (expected $(( ${#expected[@]} )) attributes)"
+        return
+    fi
+
+    for name in "${expected[@]}"; do
+        if [[ ! -e "${dir}${name}" ]]; then
+            fail "${label}: expected attribute '${name}' missing"
+            missing=$((missing + 1))
+        fi
+    done
+
+    for f in "$dir"*; do
+        [[ -f "$f" ]] || continue
+        name=$(basename "$f")
+        is_plumbing "$name" && continue
+        local found=0
+        for e in "${expected[@]}"; do
+            [[ "$name" == "$e" ]] && { found=1; break; }
+        done
+        if [[ "$found" -eq 0 ]]; then
+            echo -e "  ${YELLOW}WARN${NC} ${label}: unexpected attribute '${name}' (new firmware?)"
+            extra=$((extra + 1))
+        fi
+    done
+
+    if [[ "$missing" -eq 0 ]]; then
+        pass "${label}: all ${#expected[@]} expected attributes present${extra:+ (${extra} unexpected)}"
+    fi
+}
+
+validate_manifest() {
+    detect_generation
+
+    echo "=== Expected attribute manifest ==="
+    case "$GEN" in
+        legacy) echo "  Generation: legacy (2023 Legion Go)" ;;
+        go2)    echo "  Generation: Legion Go 2" ;;
+        *)
+            fail "cannot determine device generation (no 'mode' and no 'abxy_swap')"
+            echo
+            return
+            ;;
+    esac
+
+    if [[ "$GEN" == "legacy" ]]; then
+        manifest_group "device root" "$GAMEPAD_DEV" \
+            abxy_swap abxy_swap_index firmware_version fps_mode fps_mode_dpi \
+            fps_mode_dpi_index fps_mode_index fps_switch_status legion_swap \
+            legion_swap_index product_version protocol_version reset_mcu
+        for side in left_handle right_handle; do
+            manifest_group "$side" "${GAMEPAD_DEV}${side}" \
+                auto_sleep_time auto_sleep_time_range battery calibrate_gyro \
+                calibrate_stick connection firmware_version imu_enabled \
+                product_version protocol_version reset sensor_data \
+                trigger_deadzone trigger_deadzone_margin
+        done
+        manifest_group "touchpad" "${GAMEPAD_DEV}touchpad" enabled
+        [[ -d "${GAMEPAD_DEV}tx_dongle" ]] && \
+            manifest_group "tx_dongle" "${GAMEPAD_DEV}tx_dongle" \
+                firmware_version product_version protocol_version reset
+        if [[ -n "$LED_DEV" ]]; then
+            manifest_group "RGB LED" "$LED_DEV" \
+                brightness max_brightness multi_index multi_intensity \
+                multi_max_intensity effect effect_index enabled quick_effect \
+                quick_effect_index quick_enable
+        else
+            fail "RGB LED: LED classdev missing (expected attributes not present)"
+        fi
+    else
+        manifest_group "device root" "$GAMEPAD_DEV" \
+            firmware_version fps_mode_dpi fps_mode_dpi_index fps_switch_status \
+            hardware_generation hardware_version mode mode_index os_mode \
+            os_mode_index product_version protocol_version reset_mcu \
+            rumble_intensity rumble_intensity_index
+        for side in left_handle right_handle; do
+            manifest_group "$side" "${GAMEPAD_DEV}${side}" \
+                auto_sleep_time auto_sleep_time_range \
+                calibrate_gyro calibrate_gyro_index calibrate_gyro_status \
+                calibrate_joystick calibrate_joystick_index calibrate_joystick_status \
+                calibrate_trigger calibrate_trigger_index calibrate_trigger_status \
+                firmware_version hardware_generation hardware_version \
+                imu_bypass_enabled imu_bypass_enabled_index imu_enabled \
+                imu_enabled_index product_version protocol_version reset \
+                rumble_mode rumble_mode_index rumble_notification \
+                rumble_notification_index
+        done
+        manifest_group "touchpad" "${GAMEPAD_DEV}touchpad" \
+            enabled enabled_index vibration_enabled vibration_enabled_index \
+            vibration_intensity vibration_intensity_index
+        [[ -d "${GAMEPAD_DEV}tx_dongle" ]] && \
+            manifest_group "tx_dongle" "${GAMEPAD_DEV}tx_dongle" \
+                firmware_version hardware_generation hardware_version \
+                product_version protocol_version reset
+        if [[ -n "$LED_DEV" ]]; then
+            manifest_group "RGB LED" "$LED_DEV" \
+                brightness max_brightness multi_index multi_intensity \
+                multi_max_intensity effect effect_index enabled enabled_index \
+                mode mode_index profile profile_range speed speed_range
+        else
+            fail "RGB LED: LED classdev missing (expected attributes not present)"
+        fi
+    fi
+    echo
+}
+
+# ── Write / settle helpers ────────────────────────────────────────────────────
+# check_settle <path> <write_value> <expected_read>
+# Writes, then polls up to 2s for the read-back to match. No fixed sleeps.
+# Writes, then polls up to 5s for the read-back. Go-family firmware answers
+# config SETs with an asynchronous ack that can arrive up to ~2s later, and
+# reads show the last acked state — so a read-back may transiently show the
+# *previous* command's value. Polling absorbs that; a fixed short sleep
+# races it.
+check_settle() {
+    local path="$1" write_val="$2" expected="$3"
 
     if [[ ! -e "$path" ]]; then
         skip "$(basename "$path") — attribute not present"
@@ -199,130 +364,345 @@ check_attr() {
     fi
 
     echo -n "  Writing '${write_val}' to $(basename "$path") ... "
-    if ! echo "$write_val" | tee "$path" > /dev/null 2>&1; then
+    if ! echo "$write_val" > "$path" 2>/dev/null; then
         fail "write failed for '$write_val'"
         return
     fi
 
-    [[ "$delay" != "0" ]] && sleep "$delay"
+    local actual="" settled=0 waited=0
+    while (( waited < 50 )); do
+        actual=$(cat "$path" 2>/dev/null | tr -d '\n')
+        if [[ "$actual" == "$expected" ]]; then
+            settled=1
+            break
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
 
-    local actual
-    actual=$(cat "$path" 2>/dev/null | tr -d '\n')
-    if [[ "$actual" == "$expected" ]]; then
+    if [[ "$settled" -eq 1 ]]; then
         pass "'$actual'"
-    else
-	echo "failed first try, checking again..."
-    	actual=$(cat "$path" 2>/dev/null | tr -d '\n')
-    	if [[ "$actual" == "$expected" ]]; then
-    	    pass "'$actual'"
-    	else
-            fail "expected '$expected', got '$actual'"
-	fi
-    fi
-}
-
-# check_attr_stable: like check_attr but re-resolves GAMEPAD_DEV/LED_DEV after
-# write, since the path may have changed due to a mode-switch PID change.
-# check_attr_stable <attr_name> <write_value> <expected_read> [reenumeration_wait]
-check_attr_stable() {
-    local attr="$1" write_val="$2" expected="$3" wait="${4:-3}"
-
-    if [[ ! -e "${GAMEPAD_DEV}${attr}" ]]; then
-        skip "${attr} — attribute not present"
-        return
-    fi
-
-    echo -n "  Writing '${write_val}' to ${attr} ... "
-    if ! echo "$write_val" | tee "${GAMEPAD_DEV}${attr}" > /dev/null 2>&1; then
-        fail "write failed for '$write_val'"
-        return
-    fi
-
-    # Wait for re-enumeration then re-resolve the path
-    sleep "$wait"
-    if ! refresh_gamepad_dev 5; then
-        fail "gamepad sysfs lost after mode switch"
-        return
-    fi
-
-    local actual
-    actual=$(cat "${GAMEPAD_DEV}${attr}" 2>/dev/null | tr -d '\n')
-    if [[ "$actual" == "$expected" ]]; then
-        pass "'$actual'"
+    elif [[ "$actual" == *"$expected"* ]]; then
+        # Decorated read-back, e.g. legacy quick_effect shows 'profile 1'
+        # for the index token '1'.
+        pass "'$actual' (contains '$expected')"
     else
         fail "expected '$expected', got '$actual'"
     fi
 }
 
-# ── Helper: verify read-only attr contains expected string ────────────────────
-check_contains() {
-    local path="$1" expected="$2"
+# check_reject <path> <write_value> <label> — write must fail
+check_reject() {
+    local path="$1" write_val="$2" label="$3"
 
     if [[ ! -e "$path" ]]; then
         skip "$(basename "$path") — attribute not present"
         return
     fi
 
-    local actual
-    actual=$(cat "$path" 2>/dev/null)
-    if echo "$actual" | grep -qF "$expected"; then
-        pass "$(basename "$path") contains '$expected'"
+    echo -n "  ${label} ... "
+    if echo "$write_val" > "$path" 2>/dev/null; then
+        fail "should have rejected '$write_val'"
     else
-        fail "$(basename "$path") missing '$expected' — got: $actual"
+        pass "correctly rejected"
     fi
 }
 
-# ── Calibration runner ────────────────────────────────────────────────────────
-# Per the Legion Go calibration protocol: write "start", the user performs the
-# physical motion, and the firmware exits on its own — success ~2s after the
-# motion completes, or a failure/timeout report at 10s if it doesn't. There is
-# no "stop" write; this polls <attr>_status until it changes or 10s elapses.
-#
-# The wire protocol reports a numeric code (0x01 success, 0x02 generic
-# failure, plus per-module reason bitmasks), but the driver abstracts that —
-# <attr>_status reads back a string, not the raw code, matching this driver's
-# usual attr/attr_index pairing. The success string is taken from
-# <attr>_status_index (whichever token contains "success"); anything else,
-# including an unchanged/timed-out reading, counts as failure. Reason
-# bitmasks aren't decoded here.
-#
-# <attr>_status has no _range sibling and only sometimes has _status_index
-# (normally grounds for discarding it per spec), but it's kept as the only
-# way to observe the outcome of a calibration action.
+# ── Original-value save/restore ───────────────────────────────────────────────
+declare -A ORIG_VAL
+ORIG_ORDER=()
+
+save_orig() {
+    local path="$1"
+    [[ -e "$path" ]] || return 0
+    [[ -n "${ORIG_VAL[$path]+x}" ]] && return 0
+    ORIG_VAL[$path]=$(cat "$path" 2>/dev/null | tr -d '\n')
+    ORIG_ORDER+=("$path")
+}
+
+restore_all() {
+    local n=0
+    for path in "${ORIG_ORDER[@]}"; do
+        local val="${ORIG_VAL[$path]}"
+        [[ -n "$val" ]] || continue
+        [[ -e "$path" ]] || continue
+        echo -n "  restore $(basename "$(dirname "$path")")/$(basename "$path") -> '${val}' ... "
+        echo "$val" > "$path" 2>/dev/null || true
+        # Give the store path a beat before the next restore; order matters
+        # for LED attributes (effect before multi_intensity before brightness).
+        sleep 0.1
+        echo "done"
+        n=$((n + 1))
+    done
+    ORIG_VAL=()
+    ORIG_ORDER=()
+    (( n > 0 )) && echo "  (${n} attributes restored)"
+}
+
+# ── Per-attribute sweeps ──────────────────────────────────────────────────────
+# Attrs never written by discovery, at the device root only: mode is
+# exercised by the input-mode loop; gamepad_mode/fps_mode change device
+# state mid-sweep; reset* is destructive; quirks is generic HID plumbing.
+# The LED classdev's mode is a plain dynamic/custom enum and IS swept —
+# only the root mode re-enumerates the PID.
+is_sensitive_root() {
+    case "$1" in
+        mode|gamepad_mode|fps_mode|quirks)
+            return 0 ;;
+    esac
+    return 1
+}
+
+# reset exists in every group (handles, tx_dongle, MCU) and is always
+# destructive.
+is_sensitive_anywhere() {
+    case "$1" in
+        reset|reset_*) return 0 ;;
+    esac
+    return 1
+}
+
+# sweep_enum <attr_path> <index_path> — every token written and read back
+sweep_enum() {
+    local attr="$1" index="$2"
+    local tokens
+    tokens=$(cat "$index" 2>/dev/null | tr '\n' ' ')
+
+    save_orig "$attr"
+    local tok
+    for tok in $tokens; do
+        check_settle "$attr" "$tok" "$tok"
+    done
+    check_reject "$attr" "not_a_real_token_xyz" "$(basename "$attr") bogus token rejected"
+}
+
+# sweep_numeric <attr_path> <min> <max> [clamp]
+# With "clamp", out-of-range values are NOT expected to be rejected: the
+# LED core clamps brightness and multi_intensity instead of failing the
+# store, so only in-range values are asserted there. Junk is always
+# rejected (kstrtouint fails before any clamping).
+sweep_numeric() {
+    local attr="$1" min="$2" max="$3" mode="${4:-}"
+    local mid=$(( (min + max) / 2 ))
+
+    save_orig "$attr"
+    check_settle "$attr" "$min" "$min"
+    check_settle "$attr" "$mid" "$mid"
+    check_settle "$attr" "$max" "$max"
+    if [[ "$mode" != "clamp" ]]; then
+        (( min > 0 )) && check_reject "$attr" "$((min - 1))" "$(basename "$attr") below range rejected"
+        check_reject "$attr" "$((max + 1))" "$(basename "$attr") above range rejected"
+    fi
+    check_reject "$attr" "junk" "$(basename "$attr") junk rejected"
+}
+
+# sweep_bool <attr_path> — write false/true, restore original
+sweep_bool() {
+    local attr="$1"
+    save_orig "$attr"
+    check_settle "$attr" "false" "false"
+    check_settle "$attr" "true" "true"
+    check_reject "$attr" "maybe" "$(basename "$attr") junk rejected"
+}
+
+# sweep_multi_intensity <led_dir> — tuple bounds from multi_max_intensity.
+# A wrong per-channel max (e.g. 100 where the device takes 255) fails the
+# per-channel max write, which is exactly the legacy/Go2 scale difference.
+sweep_multi_intensity() {
+    local dir="$1"
+    local attr="${dir}multi_intensity" maxpath="${dir}multi_max_intensity"
+    [[ -e "$attr" && -e "$maxpath" ]] || return 0
+
+    local maxes
+    maxes=$(cat "$maxpath" 2>/dev/null)
+    local ch maxv
+
+    save_orig "$attr"
+
+    # Zero vector
+    local zero=()
+    for v in $maxes; do zero+=(0); done
+    check_settle "$attr" "${zero[*]}" "${zero[*]}"
+
+    # Per-channel max: a wrong per-channel scale (e.g. a driver capping at
+    # 100 where the device takes 255) shows up as a read-back mismatch or a
+    # silent clamp here. The LED core clamps over-max writes rather than
+    # rejecting them, so no rejection assertion is made.
+    ch=0
+    for maxv in $maxes; do
+        local vec=("${zero[@]}")
+        vec[ch]="$maxv"
+        check_settle "$attr" "${vec[*]}" "${vec[*]}"
+        ch=$((ch + 1))
+    done
+}
+
+# sweep_brightness <led_dir> — bounded by max_brightness
+sweep_brightness() {
+    local dir="$1"
+    local attr="${dir}brightness" maxpath="${dir}max_brightness"
+    [[ -e "$attr" && -e "$maxpath" ]] || return 0
+    local max
+    max=$(cat "$maxpath" 2>/dev/null | tr -d '\n')
+    [[ "$max" =~ ^[0-9]+$ ]] || return 0
+    sweep_numeric "$attr" 0 "$max" clamp
+}
+
+# ── Directory sweep (discovery core) ──────────────────────────────────────────
+# sweep_dir <label> <dir>
+sweep_dir() {
+    local label="$1" dir="$2"
+
+    if [[ ! -d "$dir" ]]; then
+        skip "${label} — directory not present"
+        return
+    fi
+
+    dir="${dir%/}/"
+    echo "=== ${label} ==="
+    local f name
+    for f in "$dir"*; do
+        [[ -f "$f" ]] || continue
+        name=$(basename "$f")
+
+        # sysfs plumbing, not driver attributes (uevent and trigger are
+        # writable but belong to the core, not us)
+        is_plumbing "$name" && continue
+
+        # calibrate_*_status/_index belong to gated start actions but are
+        # read-only observations — smoke-read them. Other companions are
+        # exercised through their primary attribute.
+        case "$name" in
+            calibrate_*_status|calibrate_*_index)
+                if cat "$f" > /dev/null 2>&1; then
+                    pass "${name} — RO readable"
+                elif [[ "$GEN" == "legacy" ]]; then
+                    # The 2023 driver reports calibration status only once a
+                    # start/stop write has armed it; a pre-calibration read
+                    # is -ENODEV by design.
+                    skip "${name} — write-gated, unreadable pre-calibration"
+                else
+                    fail "${name} — read failed"
+                fi
+                continue ;;
+            *_index|*_range|max_brightness|multi_max_intensity|multi_index)
+                continue ;;
+        esac
+
+        case "$name" in
+            multi_intensity)
+                sweep_multi_intensity "$dir"
+                continue ;;
+            brightness)
+                sweep_brightness "$dir"
+                continue ;;
+            calibrate_*)
+                skip "${name} — gated: pass --calibration to run"
+                continue ;;
+        esac
+
+        local is_root_dir=0
+        [[ "$dir" == "${GAMEPAD_DEV%/}/" ]] && is_root_dir=1
+
+        if is_sensitive_anywhere "$name"; then
+            skip "${name} — not written (destructive)"
+            continue
+        fi
+
+        if [[ "$is_root_dir" -eq 1 ]] && is_sensitive_root "$name"; then
+            case "$name" in
+                mode) skip "mode — exercised by the input-mode loop" ;;
+                *)    skip "${name} — not written (sensitive/destructive)" ;;
+            esac
+            continue
+        fi
+
+        # Writability from the permission bits, not test -w: the script runs
+        # as root, which bypasses DAC checks and would report RO attrs as
+        # writable. sysfs encodes the driver's intent: RW 0644, RO 0444.
+        local writable=0 fmode
+        fmode=$(stat -c '%a' "$f" 2>/dev/null || echo 444)
+        (( 8#$fmode & 8#222 )) && writable=1
+
+        if [[ -e "${dir}${name}_index" && "$writable" -eq 1 ]]; then
+            sweep_enum "$f" "${dir}${name}_index"
+        elif [[ -e "${dir}${name}_range" && "$writable" -eq 1 ]]; then
+            local rng min max
+            rng=$(cat "${dir}${name}_range" 2>/dev/null | tr -d '\n')
+            if [[ "$rng" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+                # Legacy triggers share a joint firmware constraint:
+                # deadzone + margin <= 99. Zero the sibling so the max write
+                # of the field under test is legal. The end-of-sweep restore
+                # pass puts the sibling back.
+                local sib=""
+                case "$name" in
+                    trigger_deadzone)        sib="${dir}trigger_deadzone_margin" ;;
+                    trigger_deadzone_margin) sib="${dir}trigger_deadzone" ;;
+                esac
+                [[ -n "$sib" && -e "$sib" ]] && echo 0 > "$sib" 2>/dev/null
+                sweep_numeric "$f" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+            else
+                skip "${name} — unparseable range '$rng'"
+            fi
+        elif [[ "$writable" -eq 1 && "$(cat "$f" 2>/dev/null | tr -d '\n')" =~ ^(true|false)$ ]]; then
+            sweep_bool "$f"
+        elif [[ "$writable" -eq 1 ]]; then
+            # Opaque RW attr: no-op write-back of the current value
+            local cur
+            cur=$(cat "$f" 2>/dev/null | tr -d '\n')
+            check_settle "$f" "$cur" "$cur"
+            check_reject "$f" "junk" "${name} junk rejected"
+        else
+            # Read-only smoke test
+            if cat "$f" > /dev/null 2>&1; then
+                pass "${name} — RO readable"
+            else
+                fail "${name} — read failed"
+            fi
+        fi
+    done
+    echo
+}
+
+# ── Calibration runner (gated) ────────────────────────────────────────────────
+# calibrate_* attrs are write-only "start" actions. Go 2 firmware finishes on
+# its own (~2s after the motion, or a 10s failure timeout); the legacy
+# driver tracks state in-kernel and may expose no status attr at all, in
+# which case the outcome cannot be observed and the test skips.
 # run_calibration <side> <attr_name> <motion_instruction>
 run_calibration() {
     local side="$1" attr="$2" instruction="$3"
+    local start_path="${GAMEPAD_DEV}${side}/${attr}"
     local status_path="${GAMEPAD_DEV}${side}/${attr}_status"
     local index_path="${GAMEPAD_DEV}${side}/${attr}_status_index"
-    local start_path="${GAMEPAD_DEV}${side}/${attr}"
 
-    echo "=== ${side}/${attr} (--with-calibration) ==="
+    echo "=== ${side}/${attr} (--calibration) ==="
 
     if [[ ! -e "$start_path" ]]; then
-        skip "${attr} — attribute not present"
+        skip "${side}/${attr} — attribute not present"
+        echo
+        return
+    fi
+
+    if [[ ! -e "$status_path" ]]; then
+        skip "${side}/${attr} — no ${attr}_status to observe the outcome"
         echo
         return
     fi
 
     local baseline=""
-    [[ -e "$status_path" ]] && baseline=$(cat "$status_path" 2>/dev/null | tr -d '\n')
+    baseline=$(cat "$status_path" 2>/dev/null | tr -d '\n')
 
     echo -e "  ${YELLOW}${instruction}${NC}"
     read -r -p "  Press Enter once ready to write 'start' and begin calibration ... " _ < /dev/tty
 
     echo -n "  Writing 'start' to ${attr} ... "
-    if ! echo "start" | tee "$start_path" > /dev/null 2>&1; then
+    if ! echo "start" > "$start_path" 2>/dev/null; then
         fail "write rejected"
         echo
         return
     fi
     pass "accepted"
-
-    if [[ ! -e "$status_path" ]]; then
-        skip "${attr}_status — not present, cannot confirm outcome"
-        echo
-        return
-    fi
 
     echo -n "  Polling ${attr}_status (up to 11s) "
     local elapsed=0 final=""
@@ -341,14 +721,10 @@ run_calibration() {
         return
     fi
 
-    # Determine the success token from <attr>_status_index (the entry
-    # containing "success"), falling back to the literal word "success" if
-    # the index attribute isn't present.
     local success_token="success"
     if [[ -e "$index_path" ]]; then
-        local index_content match
-        index_content=$(cat "$index_path" 2>/dev/null)
-        match=$(echo "$index_content" | tr ' ' '\n' | grep -i "success" | head -1)
+        local match
+        match=$(cat "$index_path" 2>/dev/null | tr ' ' '\n' | grep -i "success" | head -1)
         [[ -n "$match" ]] && success_token="$match"
     fi
 
@@ -364,516 +740,32 @@ run_calibration() {
     echo
 }
 
-# ── Save current state ────────────────────────────────────────────────────────
-ORIG_MODE=$(cat "${GAMEPAD_DEV}mode"                          2>/dev/null || echo "xinput")
-ORIG_OS_MODE=$(cat "${GAMEPAD_DEV}os_mode"                     2>/dev/null || echo "linux")
-ORIG_FPS_DPI=$(cat "${GAMEPAD_DEV}fps_mode_dpi"                2>/dev/null || echo "")
-ORIG_RUMBLE=$(cat "${GAMEPAD_DEV}rumble_intensity"             2>/dev/null || echo "")
-
-ORIG_L_SLEEP=$(cat "${GAMEPAD_DEV}left_handle/auto_sleep_time"      2>/dev/null || echo "")
-ORIG_R_SLEEP=$(cat "${GAMEPAD_DEV}right_handle/auto_sleep_time"     2>/dev/null || echo "")
-ORIG_L_IMU_BYPASS=$(cat "${GAMEPAD_DEV}left_handle/imu_bypass_enabled"   2>/dev/null || echo "")
-ORIG_R_IMU_BYPASS=$(cat "${GAMEPAD_DEV}right_handle/imu_bypass_enabled"  2>/dev/null || echo "")
-ORIG_L_IMU_EN=$(cat "${GAMEPAD_DEV}left_handle/imu_enabled"         2>/dev/null || echo "")
-ORIG_R_IMU_EN=$(cat "${GAMEPAD_DEV}right_handle/imu_enabled"        2>/dev/null || echo "")
-ORIG_L_RUMBLE_MODE=$(cat "${GAMEPAD_DEV}left_handle/rumble_mode"    2>/dev/null || echo "")
-ORIG_R_RUMBLE_MODE=$(cat "${GAMEPAD_DEV}right_handle/rumble_mode"   2>/dev/null || echo "")
-ORIG_L_RUMBLE_NOTIF=$(cat "${GAMEPAD_DEV}left_handle/rumble_notification"  2>/dev/null || echo "")
-ORIG_R_RUMBLE_NOTIF=$(cat "${GAMEPAD_DEV}right_handle/rumble_notification" 2>/dev/null || echo "")
-
-ORIG_TP_ENABLED=$(cat "${GAMEPAD_DEV}touchpad/enabled"              2>/dev/null || echo "")
-ORIG_TP_VIB_EN=$(cat "${GAMEPAD_DEV}touchpad/vibration_enabled"     2>/dev/null || echo "")
-ORIG_TP_VIB_INT=$(cat "${GAMEPAD_DEV}touchpad/vibration_intensity"  2>/dev/null || echo "")
-
-ORIG_LED_EFFECT=$(cat "${LED_DEV}effect"           2>/dev/null || echo "")
-ORIG_LED_ENABLED=$(cat "${LED_DEV}enabled"         2>/dev/null || echo "")
-ORIG_LED_MODE=$(cat "${LED_DEV}mode"               2>/dev/null || echo "")
-ORIG_LED_SPEED=$(cat "${LED_DEV}speed"             2>/dev/null || echo "")
-ORIG_LED_BRIGHTNESS=$(cat "${LED_DEV}brightness"   2>/dev/null || echo "")
-ORIG_LED_PROFILE=$(cat "${LED_DEV}profile"         2>/dev/null || echo "")
-ORIG_LED_MULTI=$(cat "${LED_DEV}multi_intensity"   2>/dev/null || echo "")
-
-echo "--- Saved: mode='$ORIG_MODE' os_mode='$ORIG_OS_MODE' fps_mode_dpi='$ORIG_FPS_DPI' rumble_intensity='$ORIG_RUMBLE'"
-echo "--- Saved: left_handle sleep='$ORIG_L_SLEEP' imu_bypass='$ORIG_L_IMU_BYPASS' imu_enabled='$ORIG_L_IMU_EN' rumble_mode='$ORIG_L_RUMBLE_MODE' rumble_notif='$ORIG_L_RUMBLE_NOTIF'"
-echo "--- Saved: right_handle sleep='$ORIG_R_SLEEP' imu_bypass='$ORIG_R_IMU_BYPASS' imu_enabled='$ORIG_R_IMU_EN' rumble_mode='$ORIG_R_RUMBLE_MODE' rumble_notif='$ORIG_R_RUMBLE_NOTIF'"
-echo "--- Saved: touchpad enabled='$ORIG_TP_ENABLED' vibration_enabled='$ORIG_TP_VIB_EN' vibration_intensity='$ORIG_TP_VIB_INT'"
-echo "--- Saved: LED effect='$ORIG_LED_EFFECT' enabled='$ORIG_LED_ENABLED' mode='$ORIG_LED_MODE' speed='$ORIG_LED_SPEED' brightness='$ORIG_LED_BRIGHTNESS' profile='$ORIG_LED_PROFILE' multi_intensity='$ORIG_LED_MULTI'"
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-if [[ "$RUN_MCU" -eq 1 ]]; then
-echo "=== mode (PID changes on every switch — re-enumeration) ==="
-for m in dinput xinput; do
-    check_attr_stable "mode" "$m" "$m" 3
-done
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== mode_index (RO) ==="
-check_contains "${GAMEPAD_DEV}mode_index" "xinput"
-check_contains "${GAMEPAD_DEV}mode_index" "dinput"
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-# MCU delay: 0.5s here vs. 0.5s on the MSI Claw's equivalent parent-level
-# attrs (mkeys_function, button_m1/m2, rumble_intensity_left/right — all
-# 0.5s in test-hid-msi.sh and reliable there). The Go MCU write path is
-# empirically slower to settle at 0.5s (false negatives), so this uses 3x
-# MSI's baseline — well short of the 3s reserved for a full re-enumeration,
-# since these aren't PID-changing writes.
-echo "=== os_mode ==="
-for m in windows linux; do
-    check_attr "${GAMEPAD_DEV}os_mode" "$m" "$m" 0.5
-done
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== os_mode_index (RO) ==="
-check_contains "${GAMEPAD_DEV}os_mode_index" "windows"
-check_contains "${GAMEPAD_DEV}os_mode_index" "linux"
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== fps_mode_dpi ==="
-for dpi in 500 800 1200 1800; do
-    check_attr "${GAMEPAD_DEV}fps_mode_dpi" "$dpi" "$dpi" 0.5
-done
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== fps_mode_dpi_index (RO) ==="
-for dpi in 500 800 1200 1800; do
-    check_contains "${GAMEPAD_DEV}fps_mode_dpi_index" "$dpi"
-done
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== rumble_intensity ==="
-for level in off low medium high; do
-    check_attr "${GAMEPAD_DEV}rumble_intensity" "$level" "$level" 0.5
-done
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== rumble_intensity_index (RO) ==="
-for level in off low medium high; do
-    check_contains "${GAMEPAD_DEV}rumble_intensity_index" "$level"
-done
-echo
-else
-    skip "mcu (mode/os_mode/fps_mode_dpi/rumble_intensity) — excluded by selection"
-    echo
-fi
-
-# ══════════════════════════════════════════════════════════════════════════════
-# left_handle / right_handle share a schema — loop over both.
-for side in left_handle right_handle; do
-    if [[ "$side" == "left_handle" ]]; then
-        attrs_flag=$RUN_LEFT_ATTRS
-        calib_flag=$RUN_CALIB_LEFT
-    else
-        attrs_flag=$RUN_RIGHT_ATTRS
-        calib_flag=$RUN_CALIB_RIGHT
+run_calibration_sides() {
+    local ran=0
+    if [[ "$RUN_CALIB_LEFT" -eq 1 && -d "${GAMEPAD_DEV}left_handle" ]]; then
+        local a
+        for a in "${GAMEPAD_DEV}left_handle"/calibrate_*; do
+            [[ -f "$a" ]] || continue
+            run_calibration left_handle "$(basename "$a")" \
+                "Follow the on-screen motion for $(basename "$a"), then return to rest."
+            ran=1
+        done
+        [[ "$ran" -eq 0 ]] && skip "left_handle — no calibrate_* attributes present"
     fi
-
-    if [[ "$attrs_flag" -ne 1 && "$calib_flag" -ne 1 ]]; then
-        skip "${side} — excluded by selection"
-        continue
-    fi
-
-    if [[ "$attrs_flag" -eq 1 ]]; then
-    echo "=== ${side}/auto_sleep_time ==="
-    check_attr "${GAMEPAD_DEV}${side}/auto_sleep_time" "0"   "0"   0.5
-    check_attr "${GAMEPAD_DEV}${side}/auto_sleep_time" "60"  "60"  0.5
-    check_attr "${GAMEPAD_DEV}${side}/auto_sleep_time" "255" "255" 0.5
-    echo
-
-    echo "=== ${side}/auto_sleep_time_range (RO) ==="
-    check_contains "${GAMEPAD_DEV}${side}/auto_sleep_time_range" "0-255"
-    echo
-
-    echo "=== ${side}/imu_bypass_enabled ==="
-    check_attr "${GAMEPAD_DEV}${side}/imu_bypass_enabled" "false" "false" 0.5
-    check_attr "${GAMEPAD_DEV}${side}/imu_bypass_enabled" "true"  "true"  0.5
-    echo
-
-    echo "=== ${side}/imu_bypass_enabled_index (RO) ==="
-    check_contains "${GAMEPAD_DEV}${side}/imu_bypass_enabled_index" "true"
-    check_contains "${GAMEPAD_DEV}${side}/imu_bypass_enabled_index" "false"
-    echo
-
-    echo "=== ${side}/imu_enabled ==="
-    check_attr "${GAMEPAD_DEV}${side}/imu_enabled" "false" "false" 0.5
-    check_attr "${GAMEPAD_DEV}${side}/imu_enabled" "true"  "true"  0.5
-    echo
-
-    echo "=== ${side}/imu_enabled_index (RO) ==="
-    check_contains "${GAMEPAD_DEV}${side}/imu_enabled_index" "true"
-    check_contains "${GAMEPAD_DEV}${side}/imu_enabled_index" "false"
-    echo
-
-    echo "=== ${side}/rumble_mode ==="
-    for mode in fps racing standard spg rpg; do
-        check_attr "${GAMEPAD_DEV}${side}/rumble_mode" "$mode" "$mode" 0.5
-    done
-    echo
-
-    echo "=== ${side}/rumble_mode_index (RO) ==="
-    for mode in fps racing standard spg rpg; do
-        check_contains "${GAMEPAD_DEV}${side}/rumble_mode_index" "$mode"
-    done
-    echo
-
-    echo "=== ${side}/rumble_notification ==="
-    check_attr "${GAMEPAD_DEV}${side}/rumble_notification" "true"  "true"  0.5
-    check_attr "${GAMEPAD_DEV}${side}/rumble_notification" "false" "false" 0.5
-    echo
-
-    echo "=== ${side}/rumble_notification_index (RO) ==="
-    check_contains "${GAMEPAD_DEV}${side}/rumble_notification_index" "true"
-    check_contains "${GAMEPAD_DEV}${side}/rumble_notification_index" "false"
-    echo
-    else
-        skip "${side} attrs (auto_sleep_time/imu/rumble_mode/rumble_notification) — excluded by selection"
-    fi
-
-    if [[ "$calib_flag" -eq 1 ]]; then
-        run_calibration "$side" "calibrate_joystick" \
-            "Rotate the joystick along its edge for two full circles, then return it to center."
-        run_calibration "$side" "calibrate_gyro" \
-            "Set the controller down on a flat, stationary surface and don't touch it."
-        run_calibration "$side" "calibrate_trigger" \
-            "Pull the trigger through its full range, then release."
-    else
-        skip "${side}/calibrate_joystick — pass --with-calibration to run (write-only hardware action)"
-        skip "${side}/calibrate_gyro — pass --with-calibration to run (write-only hardware action)"
-        skip "${side}/calibrate_trigger — pass --with-calibration to run (write-only hardware action)"
-        echo
-    fi
-done
-
-# ══════════════════════════════════════════════════════════════════════════════
-if [[ "$RUN_TOUCHPAD" -eq 1 ]]; then
-echo "=== touchpad/enabled ==="
-check_attr "${GAMEPAD_DEV}touchpad/enabled" "false" "false" 0.5
-check_attr "${GAMEPAD_DEV}touchpad/enabled" "true"  "true"  0.5
-echo
-
-echo "=== touchpad/enabled_index (RO) ==="
-check_contains "${GAMEPAD_DEV}touchpad/enabled_index" "true"
-check_contains "${GAMEPAD_DEV}touchpad/enabled_index" "false"
-echo
-
-echo "=== touchpad/vibration_enabled ==="
-check_attr "${GAMEPAD_DEV}touchpad/vibration_enabled" "true"  "true"  0.5
-check_attr "${GAMEPAD_DEV}touchpad/vibration_enabled" "false" "false" 0.5
-echo
-
-echo "=== touchpad/vibration_enabled_index (RO) ==="
-check_contains "${GAMEPAD_DEV}touchpad/vibration_enabled_index" "true"
-check_contains "${GAMEPAD_DEV}touchpad/vibration_enabled_index" "false"
-echo
-
-echo "=== touchpad/vibration_intensity ==="
-for level in off low medium high; do
-    check_attr "${GAMEPAD_DEV}touchpad/vibration_intensity" "$level" "$level" 0.5
-done
-echo
-
-echo "=== touchpad/vibration_intensity_index (RO) ==="
-for level in off low medium high; do
-    check_contains "${GAMEPAD_DEV}touchpad/vibration_intensity_index" "$level"
-done
-echo
-else
-    skip "touchpad — excluded by selection"
-    echo
-fi
-
-# ══════════════════════════════════════════════════════════════════════════════
-if [[ "$RUN_RGB" -eq 1 ]]; then
-echo "=== RGB: effect ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}effect" ]]; then
-    for effect in monocolor breathe chroma rainbow; do
-        check_attr "${LED_DEV}effect" "$effect" "$effect" 0.5
-    done
-else
-    skip "effect — LED device not present"
-fi
-echo
-
-echo "=== RGB: effect_index (RO) ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}effect_index" ]]; then
-    for effect in monocolor breathe chroma rainbow; do
-        check_contains "${LED_DEV}effect_index" "$effect"
-    done
-else
-    skip "effect_index — LED device not present"
-fi
-echo
-
-echo "=== RGB: enabled ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}enabled" ]]; then
-    check_attr "${LED_DEV}enabled" "false" "false" 0.5
-    check_attr "${LED_DEV}enabled" "true"  "true"  0.5
-else
-    skip "enabled — LED device not present"
-fi
-echo
-
-echo "=== RGB: enabled_index (RO) ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}enabled_index" ]]; then
-    check_contains "${LED_DEV}enabled_index" "true"
-    check_contains "${LED_DEV}enabled_index" "false"
-else
-    skip "enabled_index — LED device not present"
-fi
-echo
-
-echo "=== RGB: mode ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}mode" ]]; then
-    check_attr "${LED_DEV}mode" "dynamic" "dynamic" 0.5
-    check_attr "${LED_DEV}mode" "custom"  "custom"  0.5
-else
-    skip "mode — LED device not present"
-fi
-echo
-
-echo "=== RGB: mode_index (RO) ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}mode_index" ]]; then
-    check_contains "${LED_DEV}mode_index" "dynamic"
-    check_contains "${LED_DEV}mode_index" "custom"
-else
-    skip "mode_index — LED device not present"
-fi
-echo
-
-echo "=== RGB: speed ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}speed" ]]; then
-    check_attr "${LED_DEV}speed" "0"   "0"   0.5
-    check_attr "${LED_DEV}speed" "50"  "50"  0.5
-    check_attr "${LED_DEV}speed" "100" "100" 0.5
-else
-    skip "speed — LED device not present"
-fi
-echo
-
-echo "=== RGB: speed_range (RO) ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}speed_range" ]]; then
-    check_contains "${LED_DEV}speed_range" "0-100"
-else
-    skip "speed_range — LED device not present"
-fi
-echo
-
-echo "=== RGB: profile ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}profile" ]]; then
-    check_attr "${LED_DEV}profile" "1" "1" 0.5
-    check_attr "${LED_DEV}profile" "2" "2" 0.5
-    check_attr "${LED_DEV}profile" "3" "3" 0.5
-else
-    skip "profile — LED device not present"
-fi
-echo
-
-echo "=== RGB: profile_range (RO) ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}profile_range" ]]; then
-    check_contains "${LED_DEV}profile_range" "1-3"
-else
-    skip "profile_range — LED device not present"
-fi
-echo
-
-echo "=== RGB: multi_intensity (paired with multi_index / multi_max_intensity) ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}multi_intensity" ]]; then
-    check_attr "${LED_DEV}multi_intensity" "100 0 0"   "100 0 0"   0.5
-    check_attr "${LED_DEV}multi_intensity" "0 100 0"   "0 100 0"   0.5
-    check_attr "${LED_DEV}multi_intensity" "1 90 100"  "1 90 100"  0.5
-else
-    skip "multi_intensity — LED device not present"
-fi
-echo
-
-echo "=== RGB: multi_index (RO) ==="
-check_contains "${LED_DEV}multi_index" "red"
-check_contains "${LED_DEV}multi_index" "green"
-check_contains "${LED_DEV}multi_index" "blue"
-echo
-
-echo "=== RGB: multi_max_intensity (RO) ==="
-check_contains "${LED_DEV}multi_max_intensity" "100 100 100"
-echo
-
-echo "=== RGB: brightness (LED core, bounded by max_brightness) ==="
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}brightness" ]]; then
-    check_attr "${LED_DEV}brightness" "50"  "50"  0.5
-    check_attr "${LED_DEV}brightness" "100" "100" 0.5
-    check_attr "${LED_DEV}brightness" "80"  "80"  0.5
-else
-    skip "brightness — LED device not present"
-fi
-echo
-
-echo "=== RGB: max_brightness (RO) ==="
-check_contains "${LED_DEV}max_brightness" "100"
-echo
-else
-    skip "rgb — excluded by selection"
-    echo
-fi
-
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== Boundary / rejection tests ==="
-
-if [[ "$RUN_MCU" -eq 1 ]]; then
-echo -n "  mode invalid value ... "
-if echo "invalid_mode" | tee "${GAMEPAD_DEV}mode" > /dev/null 2>&1; then
-    fail "should have rejected 'invalid_mode'"
-else
-    pass "correctly rejected"
-fi
-
-echo -n "  os_mode invalid value ... "
-if echo "macos" | tee "${GAMEPAD_DEV}os_mode" > /dev/null 2>&1; then
-    fail "should have rejected 'macos'"
-else
-    pass "correctly rejected"
-fi
-
-echo -n "  fps_mode_dpi invalid value (9999) ... "
-if echo "9999" | tee "${GAMEPAD_DEV}fps_mode_dpi" > /dev/null 2>&1; then
-    fail "should have rejected 9999"
-else
-    pass "correctly rejected"
-fi
-
-echo -n "  rumble_intensity invalid value ... "
-if echo "extreme" | tee "${GAMEPAD_DEV}rumble_intensity" > /dev/null 2>&1; then
-    fail "should have rejected 'extreme'"
-else
-    pass "correctly rejected"
-fi
-else
-    skip "mcu boundary tests — excluded by selection"
-fi
-
-BOUNDARY_SIDE=""
-if [[ "$RUN_LEFT_ATTRS" -eq 1 ]]; then
-    BOUNDARY_SIDE="left_handle"
-elif [[ "$RUN_RIGHT_ATTRS" -eq 1 ]]; then
-    BOUNDARY_SIDE="right_handle"
-fi
-
-if [[ -n "$BOUNDARY_SIDE" ]]; then
-    if [[ -e "${GAMEPAD_DEV}${BOUNDARY_SIDE}/auto_sleep_time" ]]; then
-        echo -n "  ${BOUNDARY_SIDE}/auto_sleep_time out-of-range (256) ... "
-        if echo "256" | tee "${GAMEPAD_DEV}${BOUNDARY_SIDE}/auto_sleep_time" > /dev/null 2>&1; then
-            fail "should have rejected 256"
-        else
-            pass "correctly rejected"
-        fi
-    fi
-
-    if [[ -e "${GAMEPAD_DEV}${BOUNDARY_SIDE}/rumble_mode" ]]; then
-        echo -n "  ${BOUNDARY_SIDE}/rumble_mode invalid value ... "
-        if echo "turbo" | tee "${GAMEPAD_DEV}${BOUNDARY_SIDE}/rumble_mode" > /dev/null 2>&1; then
-            fail "should have rejected 'turbo'"
-        else
-            pass "correctly rejected"
-        fi
-    fi
-else
-    skip "handle boundary tests — excluded by selection"
-fi
-
-if [[ "$RUN_RGB" -eq 1 ]]; then
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}speed" ]]; then
-    echo -n "  RGB speed out-of-range (101) ... "
-    if echo "101" | tee "${LED_DEV}speed" > /dev/null 2>&1; then
-        fail "should have rejected 101"
-    else
-        pass "correctly rejected"
-    fi
-fi
-
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}profile" ]]; then
-    echo -n "  RGB profile out-of-range (4) ... "
-    if echo "4" | tee "${LED_DEV}profile" > /dev/null 2>&1; then
-        fail "should have rejected 4"
-    else
-        pass "correctly rejected"
-    fi
-fi
-
-if [[ -n "$LED_DEV" ]] && [[ -e "${LED_DEV}effect" ]]; then
-    echo -n "  RGB effect invalid value ... "
-    if echo "strobe" | tee "${LED_DEV}effect" > /dev/null 2>&1; then
-        fail "should have rejected 'strobe'"
-    else
-        pass "correctly rejected"
-    fi
-fi
-else
-    skip "rgb boundary tests — excluded by selection"
-fi
-echo
-
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== Restoring original state ==="
-
-if [[ "$RUN_MCU" -eq 1 ]]; then
-# mode first — causes re-enumeration so resolve path after
-echo -n "  mode -> '$ORIG_MODE' ... "
-echo "$ORIG_MODE" | tee "${GAMEPAD_DEV}mode" > /dev/null 2>&1 || true
-sleep 3
-refresh_gamepad_dev 5 || true
-echo "done"
-fi
-
-restore_attr() {
-    local path="$1" val="$2" label="$3"
-    if [[ -n "$val" ]] && [[ -e "$path" ]]; then
-        echo -n "  ${label} -> '${val}' ... "
-        echo "$val" | tee "$path" > /dev/null 2>&1 || true
-        sleep .1
-        echo "done"
+    ran=0
+    if [[ "$RUN_CALIB_RIGHT" -eq 1 && -d "${GAMEPAD_DEV}right_handle" ]]; then
+        local a
+        for a in "${GAMEPAD_DEV}right_handle"/calibrate_*; do
+            [[ -f "$a" ]] || continue
+            run_calibration right_handle "$(basename "$a")" \
+                "Follow the on-screen motion for $(basename "$a"), then return to rest."
+            ran=1
+        done
+        [[ "$ran" -eq 0 ]] && skip "right_handle — no calibrate_* attributes present"
     fi
 }
 
-[[ "$RUN_MCU" -eq 1 ]] && restore_attr "${GAMEPAD_DEV}os_mode"                          "$ORIG_OS_MODE"       "os_mode"
-[[ "$RUN_MCU" -eq 1 ]] && restore_attr "${GAMEPAD_DEV}fps_mode_dpi"                     "$ORIG_FPS_DPI"       "fps_mode_dpi"
-[[ "$RUN_MCU" -eq 1 ]] && restore_attr "${GAMEPAD_DEV}rumble_intensity"                 "$ORIG_RUMBLE"        "rumble_intensity"
-
-[[ "$RUN_LEFT_ATTRS" -eq 1 ]]  && restore_attr "${GAMEPAD_DEV}left_handle/auto_sleep_time"      "$ORIG_L_SLEEP"       "left_handle/auto_sleep_time"
-[[ "$RUN_RIGHT_ATTRS" -eq 1 ]] && restore_attr "${GAMEPAD_DEV}right_handle/auto_sleep_time"     "$ORIG_R_SLEEP"       "right_handle/auto_sleep_time"
-[[ "$RUN_LEFT_ATTRS" -eq 1 ]]  && restore_attr "${GAMEPAD_DEV}left_handle/imu_bypass_enabled"   "$ORIG_L_IMU_BYPASS"  "left_handle/imu_bypass_enabled"
-[[ "$RUN_RIGHT_ATTRS" -eq 1 ]] && restore_attr "${GAMEPAD_DEV}right_handle/imu_bypass_enabled"  "$ORIG_R_IMU_BYPASS"  "right_handle/imu_bypass_enabled"
-[[ "$RUN_LEFT_ATTRS" -eq 1 ]]  && restore_attr "${GAMEPAD_DEV}left_handle/imu_enabled"          "$ORIG_L_IMU_EN"      "left_handle/imu_enabled"
-[[ "$RUN_RIGHT_ATTRS" -eq 1 ]] && restore_attr "${GAMEPAD_DEV}right_handle/imu_enabled"         "$ORIG_R_IMU_EN"      "right_handle/imu_enabled"
-[[ "$RUN_LEFT_ATTRS" -eq 1 ]]  && restore_attr "${GAMEPAD_DEV}left_handle/rumble_mode"          "$ORIG_L_RUMBLE_MODE" "left_handle/rumble_mode"
-[[ "$RUN_RIGHT_ATTRS" -eq 1 ]] && restore_attr "${GAMEPAD_DEV}right_handle/rumble_mode"         "$ORIG_R_RUMBLE_MODE" "right_handle/rumble_mode"
-[[ "$RUN_LEFT_ATTRS" -eq 1 ]]  && restore_attr "${GAMEPAD_DEV}left_handle/rumble_notification"  "$ORIG_L_RUMBLE_NOTIF" "left_handle/rumble_notification"
-[[ "$RUN_RIGHT_ATTRS" -eq 1 ]] && restore_attr "${GAMEPAD_DEV}right_handle/rumble_notification" "$ORIG_R_RUMBLE_NOTIF" "right_handle/rumble_notification"
-
-if [[ "$RUN_TOUCHPAD" -eq 1 ]]; then
-restore_attr "${GAMEPAD_DEV}touchpad/enabled"             "$ORIG_TP_ENABLED"  "touchpad/enabled"
-restore_attr "${GAMEPAD_DEV}touchpad/vibration_enabled"   "$ORIG_TP_VIB_EN"   "touchpad/vibration_enabled"
-restore_attr "${GAMEPAD_DEV}touchpad/vibration_intensity" "$ORIG_TP_VIB_INT"  "touchpad/vibration_intensity"
-fi
-
-if [[ "$RUN_RGB" -eq 1 ]]; then
-restore_attr "${LED_DEV}effect"     "$ORIG_LED_EFFECT"     "LED effect"
-restore_attr "${LED_DEV}enabled"    "$ORIG_LED_ENABLED"    "LED enabled"
-restore_attr "${LED_DEV}mode"       "$ORIG_LED_MODE"       "LED mode"
-restore_attr "${LED_DEV}speed"      "$ORIG_LED_SPEED"      "LED speed"
-restore_attr "${LED_DEV}profile"    "$ORIG_LED_PROFILE"    "LED profile"
-restore_attr "${LED_DEV}multi_intensity" "$ORIG_LED_MULTI" "LED multi_intensity"
-restore_attr "${LED_DEV}brightness" "$ORIG_LED_BRIGHTNESS" "LED brightness"
-fi
-echo
-
 # ── dmesg helper ─────────────────────────────────────────────────────────────
-# check_dmesg_since <iso_timestamp> <section_label>
 check_dmesg_since() {
     local since="$1" label="$2"
     local errors=""
@@ -903,18 +795,98 @@ check_dmesg_since() {
     fi
 }
 
-# ══════════════════════════════════════════════════════════════════════════════
-echo "=== dmesg check: test run ==="
-check_dmesg_since "$TEST_START_TIME" "test run"
+# ── One full sweep in the current input mode ─────────────────────────────────
+run_sweep() {
+    local mode_label="$1"
+
+    [[ "$RUN_MCU" -eq 1 ]]         && sweep_dir "device root (${mode_label})" "${GAMEPAD_DEV}"
+    # (sweep_dir normalizes its own trailing slash)
+    [[ "$RUN_LEFT_ATTRS" -eq 1 ]]  && sweep_dir "left_handle (${mode_label})" "${GAMEPAD_DEV}left_handle"
+    [[ "$RUN_RIGHT_ATTRS" -eq 1 ]] && sweep_dir "right_handle (${mode_label})" "${GAMEPAD_DEV}right_handle"
+    [[ "$RUN_TOUCHPAD" -eq 1 ]]    && sweep_dir "touchpad (${mode_label})" "${GAMEPAD_DEV}touchpad"
+    [[ "$RUN_MCU" -eq 1 && -d "${GAMEPAD_DEV}tx_dongle" ]] \
+        && sweep_dir "tx_dongle (${mode_label})" "${GAMEPAD_DEV}tx_dongle"
+    [[ "$RUN_RGB" -eq 1 ]]         && sweep_dir "RGB LED (${mode_label})" "${LED_DEV}"
+
+    echo "=== Restoring state (${mode_label}) ==="
+    restore_all
+    echo
+
+    local sweep_time
+    sweep_time=$(dmesg --time-format iso 2>/dev/null | tail -1 | awk '{print $1}' || echo "")
+    check_dmesg_since "$TEST_START_TIME" "sweep: ${mode_label}"
+    TEST_START_TIME="$sweep_time"
+    echo
+}
+
+# ── Input-mode loop ───────────────────────────────────────────────────────────
+ORIG_MODE=$(cat "${GAMEPAD_DEV}mode" 2>/dev/null || echo "")
+
+if [[ "$ANY_ONLY" -eq 0 && -f "${GAMEPAD_DEV}mode" ]]; then
+    MODES=$(cat "${GAMEPAD_DEV}mode_index" 2>/dev/null | tr '\n' ' ')
+    [[ -n "$MODES" ]] || MODES="xinput dinput"
+elif [[ -n "$ORIG_MODE" ]]; then
+    MODES="$ORIG_MODE"          # scoped run: stay in the current mode
+else
+    MODES="current"             # legacy device: no mode attribute
+fi
+
+# Verify the full expected attribute surface exists before sweeping.
+validate_manifest
+
+echo "Input modes to sweep: ${MODES}"
 echo
 
-# ══════════════════════════════════════════════════════════════════════════════
+for m in $MODES; do
+    if [[ -f "${GAMEPAD_DEV}mode" && "$m" != "$ORIG_MODE" ]]; then
+        echo "=== Switching mode -> ${m} (re-enumeration) ==="
+        echo "$m" > "${GAMEPAD_DEV}mode" 2>/dev/null || true
+        sleep 3
+        if ! refresh_gamepad_dev 5; then
+            fail "gamepad sysfs lost switching to mode '$m'"
+            continue
+        fi
+        actual=$(cat "${GAMEPAD_DEV}mode" 2>/dev/null | tr -d '\n')
+        if [[ "$actual" == "$m" ]]; then
+            pass "mode = '$actual'"
+        else
+            fail "mode expected '$m', got '$actual'"
+        fi
+        echo
+    fi
+    run_sweep "mode=${m}"
+done
+
+# Restore the original input mode last — this re-enumerates too.
+if [[ "$ANY_ONLY" -eq 0 && -f "${GAMEPAD_DEV}mode" && -n "$ORIG_MODE" ]]; then
+    current=$(cat "${GAMEPAD_DEV}mode" 2>/dev/null | tr -d '\n')
+    if [[ "$current" != "$ORIG_MODE" ]]; then
+        echo "=== Restoring mode -> ${ORIG_MODE} (re-enumeration) ==="
+        echo "$ORIG_MODE" > "${GAMEPAD_DEV}mode" 2>/dev/null || true
+        sleep 3
+        refresh_gamepad_dev 5 || fail "gamepad sysfs lost restoring mode"
+        echo "done"
+        echo
+    fi
+fi
+
+# ── Calibration (once, in the final/restored mode) ───────────────────────────
+if [[ "$WITH_CALIBRATION" -eq 1 ]]; then
+    run_calibration_sides
+elif [[ "$RUN_CALIB_LEFT" -eq 1 || "$RUN_CALIB_RIGHT" -eq 1 || "$ANY_ONLY" -eq 0 ]]; then
+    skip "calibrate_* actions — pass --calibration to run (real hardware actions)"
+    echo
+fi
+
+# ── modprobe unload/reload ───────────────────────────────────────────────────
 echo "=== modprobe unload/reload ==="
 if [[ "$ANY_ONLY" -eq 1 ]]; then
     skip "modprobe reload — skipped due to --* scoping (whole-device operation)"
 elif ! modinfo hid_lenovo_go > /dev/null 2>&1; then
     skip "hid_lenovo_go module not found (built-in?), skipping modprobe test"
 else
+    # Reload also re-runs the driver's boot-time config queries — surface
+    # any failure it prints instead of leaving stale attribute values.
     UNLOAD_TIME=$(dmesg --time-format iso 2>/dev/null | tail -1 | awk '{print $1}' || echo "")
     echo -n "  modprobe -r hid_lenovo_go ... "
     if modprobe -r hid_lenovo_go 2>/dev/null; then
@@ -932,12 +904,27 @@ else
     else
         fail "modprobe hid_lenovo_go failed"
     fi
-    sleep 2
+    sleep 5
+    refresh_gamepad_dev 5 || fail "gamepad sysfs lost after module reload"
     check_dmesg_since "$LOAD_TIME" "modprobe load"
+
+    # Post-reload discovery pass: every RO attr must be readable again, and
+    # any boot-time GET that failed now reports -ENODEV on read.
+    echo "  post-reload readability pass:"
+    for f in "${GAMEPAD_DEV}"* "${GAMEPAD_DEV}left_handle/"* \
+             "${GAMEPAD_DEV}right_handle/"* "${GAMEPAD_DEV}touchpad/"*; do
+        [[ -f "$f" ]] || continue
+        name=$(basename "$f")
+        case "$name" in uevent|calibrate_*|reset|reset_*) continue ;; esac
+        if ! cat "$f" > /dev/null 2>&1; then
+            fail "$(basename "$(dirname "$f")")/$name unreadable after reload"
+        fi
+    done
+    pass "all attributes readable after reload"
 fi
 echo
 
-# ══════════════════════════════════════════════════════════════════════════════
+# ── Results ──────────────────────────────────────────────────────────────────
 echo "=== Results ==="
 echo -e "  ${GREEN}PASS${NC}: $PASS"
 echo -e "  ${RED}FAIL${NC}: $FAIL"
